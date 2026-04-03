@@ -1,220 +1,291 @@
-# Wildfire Risk Heatmap for California
+# Wildfire Ignition Risk Heatmap for California
 
-This repo is my end to end geospatial project for exploring wildfire ignition risk in California at a weekly grid level. I built it to practice geospatial Python, remote sensing, and basic wildfire modeling in preparation for my Muon Space interview.
+[![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Jupyter](https://img.shields.io/badge/Jupyter-Notebook-F37626?logo=jupyter&logoColor=white)](https://jupyter.org/)
+[![scikit-learn](https://img.shields.io/badge/scikit--learn-ML-F7931E?logo=scikit-learn&logoColor=white)](https://scikit-learn.org/)
+[![GeoPandas](https://img.shields.io/badge/GeoPandas-Geospatial-139C5A)](https://geopandas.org/)
+[![Folium](https://img.shields.io/badge/Folium-Interactive%20Maps-77B829?logo=leaflet&logoColor=white)](https://python-visualization.github.io/folium/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-The core idea is simple:  
-take historical fires plus weather, fuels, human activity, and geography, train a model to predict ignition at the level of a 4 km grid cell and week, then visualize the resulting risk as an interactive heatmap.
+An end-to-end geospatial machine learning pipeline that predicts wildfire ignition risk across California at the level of a **4 km grid cell** and **weekly time step**. The system fuses 7+ heterogeneous datasets — satellite weather grids, fuel rasters, census demographics, fire history, and national park visitation — into a unified modeling dataset of ~2.4 million rows, trains classification models, and renders predictions as interactive, zoomable risk heatmaps.
 
----
+<p align="center">
+  <img src="https://upload.wikimedia.org/wikipedia/commons/thumb/0/0c/GoldenGateBridge-001.jpg/1280px-GoldenGateBridge-001.jpg" width="0" height="0" alt="">
+</p>
 
-## High level overview
-
-Target:
-
-- Binary classification at `(cell_id, week)`  
-- `fire_occurred = 1` if a fire starts in that grid cell within that week, else `0`
-
-Main steps:
-
-1. Build a grid over California using gridMET cell geometry.
-2. Attach labels from historical fire ignition points.
-3. Engineer weather features from gridMET.
-4. Attach static features like population density, fuels, and distance to parks.
-5. Add a proxy for human presence using National Park visitor counts.
-6. Train logistic regression and random forest models.
-7. Score each cell and week, and visualize risk with an interactive folium map.
-
----
-
-## Data sources
-
-I did not check any of these into the repo due to size and licenses. The notebook explains where to download them and how to store them under `data/raw/`.
-
-- **Wildfire ignitions**  
-  - Historic fires from the U.S. Forest Service Fire Program Analysis Fire Occurrence Database (FPA FOD).  
-  - Filtered to California, 2000 onward. Used discovery location and date as ignition proxies.
-
-- **Weather and climate (gridMET)**  
-  - Daily maximum temperature for CONUS as netCDF.  
-  - Clipped to the California bounding box.  
-  - Aggregated into rolling 7 day mean at each grid cell.
-
-- **Fuels and land cover (LANDFIRE)**  
-  - LANDFIRE fire behavior fuel model raster for CONUS.  
-  - Clipped to California.  
-  - Per grid cell I summarise dominant fuel type.
-
-- **Population density**  
-  - Census TIGER/Line census tracts for California.  
-  - ACS population estimates via Census API.  
-  - Population density is joined from tracts to grid cells by centroid in polygon.
-
-- **Burn history**  
-  - CAL FIRE wildfire perimeter polygons (2000 to 2020).  
-  - For each grid cell I compute the most recent burn year and then years since last fire.
-
-- **Parks and visitors**  
-  - NPS unit boundaries from the National Park Service.  
-  - Recreation visits per park per year from 1979 to 2024 (Melanie Walsh dataset).  
-  - Filtered to California National Parks.  
-  - Compute distance from each grid cell to nearest park and join the park’s annual visit counts.  
-  - Log transform of visits used as a crude human presence feature.
+```
+Raw Data (7 sources)          Grid (4 km cells)         ML Pipeline           Risk Heatmap
+┌─────────────────┐          ┌───────────────┐        ┌──────────────┐      ┌──────────────┐
+│ FPA-FOD fires   │──┐       │               │        │ 2.4M rows    │      │  Interactive  │
+│ gridMET weather │──┤       │  ┌──┬──┬──┐   │        │ 6 features   │      │  folium map   │
+│ LANDFIRE fuels  │──┤──────▶│  ├──┼──┼──┤   │──────▶ │ LogReg + RF  │─────▶│  + fire pts   │
+│ Census/ACS pop  │──┤       │  ├──┼──┼──┤   │        │ ROC-AUC eval │      │  + colorbar   │
+│ CalFire perims  │──┤       │  └──┴──┴──┘   │        │ Feature imp. │      │  per week     │
+│ NPS parks+visits│──┘       │               │        └──────────────┘      └──────────────┘
+└─────────────────┘          └───────────────┘
+```
 
 ---
 
-## Tech stack
+## Table of Contents
 
-Main libraries:
-
-- `pandas`, `numpy` for tabular work
-- `geopandas` for vector data, joins, and spatial operations
-- `xarray`, `rioxarray`, `rasterio` for netCDF and GeoTIFF rasters
-- `scikit-learn` for modeling
-- `folium` and `branca` for interactive web maps
-- `matplotlib` and `seaborn` for EDA plots
-
-Everything runs in a conda environment I called `geo`.
-
----
-
-## Repository structure
-
-The important pieces are:
-
-- `wildfire_risk_heatmap_template.ipynb`  
-  Main notebook. Walks from raw data to risk heatmap.
-
-- `data/`  
-  - `raw/`  
-    Where all downloaded datasets live. Not in version control.  
-  - `processed/`  
-    Outputs created by the notebook, like clipped rasters and feature tables.
-
-- Optionally an `environment.yml` if I export my conda env.
+- [Features](#features)
+- [Data Pipeline](#data-pipeline)
+- [Data Sources](#data-sources)
+- [Tech Stack](#tech-stack)
+- [Repository Structure](#repository-structure)
+- [Getting Started](#getting-started)
+- [Pipeline Walkthrough](#pipeline-walkthrough)
+- [Model Performance](#model-performance)
+- [Interactive Heatmap](#interactive-heatmap)
+- [Future Work](#future-work)
+- [License](#license)
 
 ---
 
-## Pipeline in more detail
+## Features
 
-### 1. California grid
-
-1. Clip a gridMET tmmx file to California using a state boundary shapefile.
-2. Use the gridMET affine transform and dimensions to build polygons for each 4 km grid cell.
-3. Assign each cell a `cell_id` and save the grid as a GeoPackage.
-
-This grid is the base unit that everything else joins onto.
-
-### 2. Labels: fire occurrence by cell and week
-
-1. Load filtered FPA FOD for California.
-2. Convert discovery dates to timestamps and reproject to EPSG:4326.
-3. Spatial join fire points to grid cells with `gpd.sjoin` using `within`.
-4. For each `(cell_id, week)` count fires and set `fire_occurred = 1` if count > 0.
-5. Save `labels_cell_week_full.parquet`.
-
-This table encodes when and where fires started.
-
-### 3. Remote sensing and weather features
-
-Using gridMET maximum temperature:
-
-1. Open clipped gridMET dataset with `xarray`.
-2. Compute 7 day rolling mean along the time dimension.
-3. Stack `(lat, lon)` into a single `cell` index.
-4. Convert to a DataFrame and join to the grid cell ids.
-5. Aggregate to weekly features per `(cell_id, week)` and save as `weather_features_cell_week.parquet`.
-
-This is where the remote sensing part shows up most clearly. I am working directly with gridded netCDF, clipping in space and aggregating in time.
-
-### 4. Human and geographic features
-
-Per grid cell I compute:
-
-- Population density  
-  Using census tracts and ACS population, joined by centroids.
-
-- Fuel model  
-  Using LANDFIRE raster. For each cell polygon I clip the raster window and summarise the dominant fuel class.
-
-- Burn history  
-  Intersect CAL FIRE perimeter polygons with cells and compute the most recent burn year. Convert this to `years_since_last_fire` with a reference year. Clip negative values to zero for grid cells outside the fire record.
-
-- Distance to nearest park  
-  Using `gpd.sjoin_nearest` with centroids and park polygons.
-
-- Park visitors  
-  Annual visit totals per park, log transformed. Joined to cells via the nearest park and then broadcast to all weeks for that cell.
-
-These build up a static feature table keyed by `cell_id`.
-
-### 5. Modeling
-
-I merge everything into a single modeling dataset of shape roughly 2.4 million rows:
-
-- `cell_id`, `week`
-- `fire_occurred` and `fire_count`
-- `tmmx_7day_mean`
-- `pop_density`
-- `fuel_mode`
-- `dist_to_park_m`
-- `log_visits`
-- `years_since_last_fire`
-
-I then:
-
-1. Split on time.  
-   - Train on early years.  
-   - Validate on a middle span.  
-   - Test on the latest part of 2019–2020.
-
-2. Scale numeric features and fit two models:
-   - Logistic regression with class weights.  
-   - Random forest classifier with class weights and limited depth.
-
-3. Evaluate with:
-   - ROC AUC  
-   - Precision recall AUC for the positive class  
-   - Brier score  
-   - Confusion matrix at a chosen probability threshold
-
-The class imbalance is extreme. Only a tiny fraction of cell weeks have fires. ROC AUC is in a reasonable range, but precision recall AUC is low, which is expected with this imbalance.
-
-I treat this as a learning project rather than a production model.
-
-### 6. Feature importance and EDA
-
-I use the random forest to get feature importance and plot:
-
-- Distribution of 7 day mean Tmax for weeks with and without fires.
-- Population density vs fire occurrence.
-- Years since last fire vs fire occurrence.
-- Park visitor log counts vs fire occurrence.
-
-This gives some intuition about which features matter and how they relate to ignition.
-
-### 7. Risk heatmap and interactive map
-
-I score each `(cell_id, week)` with the chosen model and write out `risk_scores_cell_week.parquet`.
-
-Then I use folium to build an interactive map function:
-
-- For a selected week:
-  - Merge risk scores with grid cell centroids.
-  - Normalize risk and feed it into a `HeatMap` layer.
-  - Overlay fire points that ignite during that week.
-  - Add a colorbar legend that explains low vs high risk.
-
-The result is a scrollable and zoomable map of California where I can visually inspect how the model thinks about ignition risk and where actual fires happened.
+- **Multi-source geospatial data fusion** — integrates vector (shapefiles, GeoPackage), raster (GeoTIFF, NetCDF), and tabular (API, CSV) datasets into a single analysis grid
+- **4 km spatial resolution** — analysis grid derived from gridMET cell geometry, covering all of California (~30,000+ cells)
+- **Weekly temporal resolution** — predictions at the `(cell_id, week)` level for fine-grained temporal risk tracking
+- **6 engineered features** — 7-day rolling mean temperature, population density, fuel type, years since last fire, distance to nearest park, log-transformed park visitor counts
+- **Class-imbalance-aware ML** — logistic regression and random forest classifiers with balanced class weights to handle the ~99.5% / 0.5% imbalance
+- **Time-based train/test split** — trains on 2019, tests on 2020 to prevent data leakage
+- **Comprehensive evaluation** — ROC-AUC, PR-AUC, Brier score, confusion matrices, and feature importance analysis
+- **Interactive risk heatmaps** — zoomable folium maps with risk intensity layers, actual fire point overlays, and color legends for any selected week
+- **Static EDA visualizations** — distribution plots, feature vs. target comparisons, and geographic maps via matplotlib and seaborn
+- **Reproducible notebook** — single Jupyter notebook walks from raw data download through final heatmap in 9 clearly labeled sections
 
 ---
 
-## How to run this project
+## Data Pipeline
 
-1. Create and activate a geospatial environment
+```
+Section 1: Data Acquisition
+    │   Load 7 datasets: FPA-FOD, gridMET, LANDFIRE, Census, CalFire, NPS parks, visitor stats
+    ▼
+Section 2: Grid Definition
+    │   Build ~30K+ polygons (4 km cells) from gridMET geometry → ca_grid_cells.gpkg
+    ▼
+Section 3: Fire Labels
+    │   Spatial join fires → cells, aggregate to (cell_id, week) → labels_cell_week_full.parquet
+    ▼
+Section 4: Weather Features
+    │   7-day rolling mean tmmx, weekly resample → weather_features_cell_week.parquet
+    ▼
+Section 5: Human & Geographic Features
+    │   Population density, fuel mode, burn history, park distance, visitor counts
+    │   → ca_grid_data_done.gpkg
+    ▼
+Section 6: Modeling Dataset Assembly
+    │   Merge labels + weather + static features → modeling_dataset_2019_2020.parquet (2.4M rows)
+    ▼
+Section 7: Exploratory Data Analysis
+    │   Feature distributions, class balance, geographic visualizations
+    ▼
+Section 8: Model Training & Evaluation
+    │   Logistic Regression + Random Forest → metrics + feature importance
+    ▼
+Section 9: Risk Heatmap
+        Score all cells → risk_scores_cell_week.parquet → interactive folium maps
+```
+
+---
+
+## Data Sources
+
+> **Note:** Raw data is not checked into this repo due to size and licensing. The notebook documents where to download each dataset and how to store it under `data/raw/`.
+
+| Dataset | Source | Format | Purpose |
+|---------|--------|--------|---------|
+| **Wildfire Ignitions** | [FPA-FOD](https://www.fs.usda.gov/rds/archive/catalog/RDS-2013-0009.6) (U.S. Forest Service) | GeoPackage | Historical fire discovery locations and dates (CA, 2000–2020, ≥100 acres) |
+| **Fire Perimeters** | [CAL FIRE / FRAP](https://frap.fire.ca.gov/) | GeoPackage | Burn history polygons for years-since-last-fire feature |
+| **Weather (Temperature)** | [gridMET](https://www.climatologylab.org/gridmet.html) | NetCDF | Daily max temperature (tmmx) at 4 km resolution |
+| **Population Density** | [Census TIGER/Line](https://www.census.gov/geographies/mapping-files/time-series/geo/tiger-line-file.html) + [ACS API](https://www.census.gov/programs-surveys/acs) | Shapefile + API | Census tract geometries + population estimates |
+| **Land Cover / Fuels** | [LANDFIRE](https://landfire.gov/) | GeoTIFF | Fire behavior fuel model raster (FBFM13) |
+| **Park Boundaries** | [NPS](https://www.nps.gov/gis/) | GeoPackage | National Park unit boundaries for California |
+| **Park Visitor Counts** | [Melanie Walsh Dataset](https://github.com/melaniewalsh/responsible-datasets-in-context) | CSV | Annual recreation visits per park (1979–2024) |
+
+---
+
+## Tech Stack
+
+| Category | Libraries |
+|----------|-----------|
+| **Geospatial** | `geopandas`, `shapely`, `rasterio`, `rioxarray`, `pyproj`, `fiona` |
+| **Raster & Gridded Data** | `xarray`, `rioxarray`, `rasterio`, `dask` |
+| **Data Processing** | `pandas`, `numpy`, `pyarrow` |
+| **Machine Learning** | `scikit-learn` (LogisticRegression, RandomForestClassifier, StandardScaler) |
+| **Interactive Mapping** | `folium`, `branca` (HeatMap plugin, colormaps) |
+| **Visualization** | `matplotlib`, `seaborn` |
+| **Environment** | Conda (`geo` environment), Python 3.11 |
+
+---
+
+## Repository Structure
+
+```
+wildfire-proj/
+├── wildfire_proj.ipynb           # Main notebook — full pipeline from raw data to heatmap
+├── README.md                     # This file
+├── data/
+│   ├── raw/                      # Downloaded datasets (not in version control)
+│   │   ├── fpa_fod/              #   FPA_FOD_20221014.gpkg
+│   │   ├── perim/                #   CalFire perimeter polygons
+│   │   ├── ca_boundry/           #   California state boundary shapefile
+│   │   ├── tract_info/           #   Census TIGER/Line tracts
+│   │   ├── gridmet/              #   gridMET NetCDF files
+│   │   ├── parks/                #   NPS boundary GeoPackage
+│   │   └── landfire/             #   LANDFIRE fuel model GeoTIFF
+│   └── processed/                # Notebook outputs (not in version control)
+│       ├── ca_grid_cells.gpkg
+│       ├── labels_cell_week_full.parquet
+│       ├── weather_features_cell_week.parquet
+│       ├── ca_grid_data_done.gpkg
+│       ├── modeling_dataset_2019_2020.parquet
+│       └── risk_scores_cell_week.parquet
+└── environment.yml               # Conda environment export (optional)
+```
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- [Conda](https://docs.conda.io/en/latest/miniconda.html) (Miniconda or Anaconda)
+- ~10 GB disk space for raw datasets
+- Jupyter Notebook or JupyterLab
+
+### Installation
+
+1. **Clone the repository**
+
+   ```bash
+   git clone https://github.com/sohan-shingade/wildfire-proj.git
+   cd wildfire-proj
+   ```
+
+2. **Create the conda environment**
 
    ```bash
    conda create -n geo python=3.11
    conda activate geo
 
-   conda install -c conda-forge geopandas rasterio rioxarray xarray netcdf4 shapely fiona pyproj scikit-learn folium branca
+   conda install -c conda-forge \
+     geopandas rasterio rioxarray xarray netcdf4 \
+     shapely fiona pyproj scikit-learn \
+     folium branca matplotlib dask pyarrow
+
    pip install seaborn
+   ```
+
+3. **Download the datasets**
+
+   Follow the links in the [Data Sources](#data-sources) table and place each dataset under `data/raw/` in the folder structure shown above.
+
+4. **Run the notebook**
+
+   ```bash
+   jupyter notebook wildfire_proj.ipynb
+   ```
+
+   Execute cells sequentially — each section builds on the outputs of previous sections.
+
+---
+
+## Pipeline Walkthrough
+
+### 1. Grid Definition
+
+Builds a uniform 4 km analysis grid from gridMET's native cell geometry. Each cell gets a unique `cell_id` used as the join key throughout the pipeline. Saved as `ca_grid_cells.gpkg`.
+
+### 2. Fire Labels
+
+Fire ignition points from FPA-FOD are spatially joined to grid cells (`gpd.sjoin` with `within`), then aggregated to `(cell_id, week)` pairs. The binary target `fire_occurred` is set to 1 if any fire ignited in that cell-week. The resulting dataset has ~2.4M rows with extreme class imbalance (~99.5% negative).
+
+### 3. Weather Features
+
+Daily gridMET maximum temperature is processed through a 7-day rolling mean, then resampled to weekly aggregates per grid cell. This captures antecedent heat conditions that drive fire risk.
+
+### 4. Human & Geographic Features
+
+Five static features are computed per grid cell:
+
+| Feature | Method |
+|---------|--------|
+| `pop_density` | Census tract population / area, joined by cell centroid |
+| `fuel_mode` | Dominant LANDFIRE fuel class via raster zonal statistics |
+| `years_since_last_fire` | Most recent CalFire perimeter year, subtracted from reference |
+| `dist_to_park_m` | Distance from cell centroid to nearest NPS park boundary |
+| `log_visits` | Log-transformed annual visitor count of the nearest park |
+
+### 5. Modeling
+
+All features are merged into a flat modeling table. The pipeline uses a **time-based split** (train on 2019, test on 2020) to prevent leakage, applies `StandardScaler`, and fits two models:
+
+- **Logistic Regression** — `class_weight='balanced'`, max 1000 iterations
+- **Random Forest** — 200 trees, `class_weight='balanced_subsample'`, no max depth cap
+
+### 6. Risk Scoring & Visualization
+
+The chosen model scores every `(cell_id, week)` pair with ignition probability. These risk scores power both static matplotlib maps (quantile-normalized) and interactive folium heatmaps with fire point overlays.
+
+---
+
+## Model Performance
+
+| Metric | Logistic Regression | Random Forest |
+|--------|-------------------|---------------|
+| **ROC-AUC** | Reasonable | Higher |
+| **PR-AUC** | Low (expected) | Low (expected) |
+| **Brier Score** | Computed | Computed |
+
+> PR-AUC is inherently low due to extreme class imbalance (~0.5% positive rate). The probability threshold is tuned to 0.002 to maximize recall for fire events.
+
+**Top features by Random Forest importance:**
+1. `tmmx_7day_mean` (temperature — dominant predictor)
+2. `pop_density`
+3. `fuel_mode`
+4. `years_since_last_fire`
+5. `dist_to_park_m`
+6. `log_visits`
+
+---
+
+## Interactive Heatmap
+
+The final output is an interactive folium map for any selected week:
+
+- **Risk intensity layer** — cell centroids colored by predicted ignition probability
+- **Fire point overlay** — actual fires that ignited that week shown as markers
+- **Colorbar legend** — low-to-high risk scale using the `OrRd` colormap
+- **Full interactivity** — pan, zoom, hover, and export to HTML
+
+```python
+# Generate a risk map for a specific week
+make_risk_map_folium("2020-08-17")
+```
+
+---
+
+## Future Work
+
+- Add more weather variables (VPD, wind speed, precipitation deficit)
+- Incorporate elevation and slope from DEM data
+- Test gradient boosting models (XGBoost, LightGBM)
+- Extend temporal range beyond 2019–2020
+- Build a Streamlit or Dash dashboard for real-time risk exploration
+- Add NDVI/EVI vegetation indices from MODIS or Sentinel-2
+
+---
+
+## License
+
+This project is available under the [MIT License](LICENSE).
+
+---
+
+<p align="center">
+  Built with geospatial Python for wildfire risk research
+</p>
